@@ -14,7 +14,8 @@
 
 import CryptoKit
 import Foundation
-import Network
+// Argmax-modification: VisitHelper fork removed `import Network` — NWPathMonitor and
+// friends are stubbed below so the shipping binary never links Network.framework.
 import os
 
 /// https://datatracker.ietf.org/doc/html/rfc7540#section-8.1.2
@@ -74,12 +75,7 @@ struct HubApi: Sendable {
 
     private let networkMonitor = NetworkMonitor()
     // Argmax-modification: removed typealias Repo/RepoType — replaced by proper public types in HubWrapper.swift
-
-    /// Session actor for metadata requests with relative redirect handling (used in HEAD requests).
-    ///
-    /// Static to share a single URLSession across all HubApi instances, preventing resource
-    /// exhaustion when many instances are created. Persists for process lifetime.
-    private static let redirectSession: RedirectSessionActor = .init()
+    // Argmax-modification: VisitHelper fork removed the static redirectSession — RedirectSessionActor is stubbed below.
 
     /// Initializes a new Hub API client.
     ///
@@ -184,33 +180,12 @@ extension HubApi {
     /// - Parameter url: The URL to request
     /// - Returns: A tuple containing the response data and HTTP response
     /// - Throws: HubClientError for authentication, network, or HTTP errors
+    // Argmax-modification: VisitHelper fork stubs this out — models ship bundled inside
+    // the signed .app, so no HTTP requests are ever issued. Keeping the signature lets
+    // HubApi.swift's remaining code compile unchanged.
     func httpGet(for url: URL) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: url)
-        if let hfToken, !hfToken.isEmpty {
-            request.setValue("Bearer \(hfToken)", forHTTPHeaderField: "Authorization")
-        }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw Hub.HubClientError.unexpectedError
-            }
-
-            switch httpResponse.statusCode {
-            case 200..<300:
-                return (data, httpResponse)
-            case 401, 403:
-                throw Hub.HubClientError.authorizationRequired
-            case 404:
-                throw Hub.HubClientError.fileNotFound(url.lastPathComponent)
-            default:
-                throw Hub.HubClientError.httpStatusCode(httpResponse.statusCode)
-            }
-        } catch let error as Hub.HubClientError {
-            throw error
-        } catch {
-            throw Hub.HubClientError.downloadError(error.localizedDescription)
-        }
+        _ = url
+        throw Hub.HubClientError.downloadError("network disabled in VisitHelper fork")
     }
 
     /// Performs an HTTP HEAD request to retrieve metadata without downloading content.
@@ -221,27 +196,10 @@ extension HubApi {
     /// - Parameter url: The URL to request
     /// - Returns: The HTTP response containing headers and status code
     /// - Throws: HubClientError if the page does not exist or is not accessible
+    // Argmax-modification: VisitHelper fork stubs this out — see httpGet above.
     func httpHead(for url: URL) async throws -> HTTPURLResponse {
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        if let hfToken, !hfToken.isEmpty {
-            request.setValue("Bearer \(hfToken)", forHTTPHeaderField: "Authorization")
-        }
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-
-        // Use shared session with redirect handling to avoid creating multiple URLSession instances
-        let session = await Self.redirectSession.get()
-        let (_, response) = try await session.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw Hub.HubClientError.unexpectedError }
-
-        switch response.statusCode {
-        case 200..<400: break // Allow redirects to pass through to the redirect delegate
-        case 401, 403: throw Hub.HubClientError.authorizationRequired
-        case 404: throw Hub.HubClientError.fileNotFound(url.lastPathComponent)
-        default: throw Hub.HubClientError.httpStatusCode(response.statusCode)
-        }
-
-        return response
+        _ = url
+        throw Hub.HubClientError.downloadError("network disabled in VisitHelper fork")
     }
 
     /// Retrieves the list of filenames in a repository that match the specified glob patterns.
@@ -784,62 +742,21 @@ extension HubApi {
     }
 }
 
-/// Network monitor helper class to help decide whether to use offline mode
+// Argmax-modification: VisitHelper fork replaces NWPathMonitor-based connectivity detection
+// with a constant stub. Every lookup resolves to "use offline mode" so HubApi's snapshot()
+// path never tries to issue HTTP requests. Keeping the NetworkStateActor + NetworkMonitor
+// symbols preserves the call sites in HubApi.swift unchanged.
 extension HubApi {
     private actor NetworkStateActor {
-        /// Assume best case connection until updated by the monitor
-        // Argmax-modification: removed public — HubApi is internal
-        var isConnected: Bool = true
-        var isExpensive: Bool = false
-        var isConstrained: Bool = false
-
-        func update(path: NWPath) {
-            isConnected = path.status == .satisfied
-            isExpensive = path.isExpensive
-            isConstrained = path.isConstrained
-        }
-
-        func shouldUseOfflineMode() -> Bool {
-            if ProcessInfo.processInfo.environment["CI_DISABLE_NETWORK_MONITOR"] == "1" {
-                return false
-            }
-            return !isConnected
-        }
+        func shouldUseOfflineMode() -> Bool { true }
     }
 
     private final class NetworkMonitor: Sendable {
-        private let monitor: NWPathMonitor
-        private let queue: DispatchQueue
-
-        // Argmax-modification: removed public — HubApi is internal
         let state: NetworkStateActor = .init()
-
         static let shared = NetworkMonitor()
-
-        init() {
-            monitor = NWPathMonitor()
-            queue = DispatchQueue(label: "HubApi.NetworkMonitor")
-            startMonitoring()
-        }
-
-        func startMonitoring() {
-            monitor.pathUpdateHandler = { [weak self] path in
-                guard let self else { return }
-                Task {
-                    await self.state.update(path: path)
-                }
-            }
-
-            monitor.start(queue: queue)
-        }
-
-        func stopMonitoring() {
-            monitor.cancel()
-        }
-
-        deinit {
-            stopMonitoring()
-        }
+        init() {}
+        func startMonitoring() {}
+        func stopMonitoring() {}
     }
 }
 
@@ -880,71 +797,6 @@ private extension FileManager {
     }
 }
 
-/// Only allow relative redirects and reject others
-/// Reference: https://github.com/huggingface/huggingface_hub/blob/b2c9a148d465b43ab90fab6e4ebcbbf5a9df27d4/src/huggingface_hub/file_download.py#L258
-private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        // Check if it's a redirect status code (300-399)
-        if (300...399).contains(response.statusCode) {
-            // Get the Location header
-            if let locationString = response.value(forHTTPHeaderField: "Location"),
-                let locationUrl = URL(string: locationString)
-            {
-                // Check if it's a relative redirect (no host component)
-                if locationUrl.host == nil {
-                    // For relative redirects, construct the new URL using the original request's base
-                    if let originalUrl = task.originalRequest?.url,
-                        var components = URLComponents(url: originalUrl, resolvingAgainstBaseURL: true)
-                    {
-                        // Update the path component with the relative path
-                        components.path = locationUrl.path
-                        components.query = locationUrl.query
-
-                        // Create new request with the resolved URL
-                        if let resolvedUrl = components.url {
-                            var newRequest = URLRequest(url: resolvedUrl)
-                            // Copy headers from original request
-                            if let headers = task.originalRequest?.allHTTPHeaderFields {
-                                for (key, value) in headers {
-                                    newRequest.setValue(value, forHTTPHeaderField: key)
-                                }
-                            }
-                            newRequest.setValue(resolvedUrl.absoluteString, forHTTPHeaderField: "Location")
-                            completionHandler(newRequest)
-                            return
-                        }
-                    }
-                }
-            }
-        }
-
-        // For all other cases (non-redirects or absolute redirects), prevent redirect
-        completionHandler(nil)
-    }
-}
-
-/// Actor to manage shared URLSession for redirect handling.
-///
-/// Lazily initializes and reuses a single URLSession across all HubApi instances
-/// to avoid resource exhaustion when running multiple tests or creating many instances.
-private actor RedirectSessionActor {
-    private var urlSession: URLSession?
-
-    func get() -> URLSession {
-        if let urlSession = urlSession {
-            return urlSession
-        }
-
-        // Create session once and reuse
-        let redirectDelegate = RedirectDelegate()
-        let session = URLSession(configuration: .default, delegate: redirectDelegate, delegateQueue: nil)
-        self.urlSession = session
-        return session
-    }
-}
+// Argmax-modification: VisitHelper fork removed RedirectDelegate + RedirectSessionActor
+// entirely — both existed only to host URLSession with a custom redirect policy. Their
+// sole caller (httpHead) is stubbed to throw before any of this machinery was needed.
